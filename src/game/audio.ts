@@ -162,6 +162,27 @@ export class GameAudio {
       case 'npc_dialogue':
         this.playTone(480, 600, 0.12, 'sine', 0.09);
         break;
+      case 'switch_hit':
+        this.playTone(620, 940, 0.18, 'triangle', 0.13);
+        break;
+      case 'gate_open':
+        this.playTone(340, 680, 0.28, 'triangle', 0.13);
+        window.setTimeout(() => this.playTone(520, 780, 0.24, 'sine', 0.11), 120);
+        break;
+      case 'gate_break':
+        this.playTone(190, 75, 0.22, 'sawtooth', 0.12);
+        this.playTone(440, 660, 0.14, 'triangle', 0.1);
+        break;
+      case 'boss_start':
+        this.playTone(330, 440, 0.2, 'triangle', 0.12);
+        break;
+      case 'wall_jump':
+        this.playTone(340, 560, 0.11, 'triangle', 0.11);
+        break;
+      case 'wind_gust':
+        this.playTone(170, 290, 0.45, 'sine', 0.06);
+        break;
+      case 'boss_defeat':
       case 'chapter_clear':
         this.playVictoryChord();
         break;

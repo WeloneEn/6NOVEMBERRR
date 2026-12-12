@@ -7,9 +7,9 @@ import { GameAudio } from './game/audio';
 import { CHAPTERS } from './game/levels';
 import { buildHudSnapshot, createWorld, stepWorld } from './game/physics';
 import { GameRenderer } from './game/renderer';
-import { loadSaveProgress, persistSaveProgress } from './game/storage';
 import { MEMORY_PHOTO_MAP, MEMORY_PHOTOS } from './game/storyData';
 import type {
+  DialogueChoice,
   DialogueLine,
   GamePhase,
   HudSnapshot,
@@ -19,359 +19,472 @@ import type {
   WorldState,
 } from './game/types';
 
-function makeInitialHud(chapterIndex: number): HudSnapshot {
-  return buildHudSnapshot(createWorld(CHAPTERS[chapterIndex]));
+const STORAGE_KEY = 'shest-noyabrey-save-v2';
+
+function loadProgress(): SaveProgress {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SaveProgress>;
+      return {
+        highestUnlockedChapter: Math.max(0, Math.min(CHAPTERS.length - 1, parsed.highestUnlockedChapter ?? 0)),
+        unlockedPhotoIds: Array.isArray(parsed.unlockedPhotoIds) ? parsed.unlockedPhotoIds : [],
+        bestChapterTimes: parsed.bestChapterTimes ?? {},
+        totalSparksCollected: parsed.totalSparksCollected ?? {},
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    highestUnlockedChapter: 0,
+    unlockedPhotoIds: [],
+    bestChapterTimes: {},
+    totalSparksCollected: {},
+  };
+}
+
+function saveProgress(progress: SaveProgress): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+interface ActiveDialogue {
+  lines: DialogueLine[];
+  index: number;
+  onComplete?: () => void;
 }
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<GameRenderer>(new GameRenderer());
   const audioRef = useRef<GameAudio>(new GameAudio());
-  const worldRef = useRef<WorldState>(createWorld(CHAPTERS[0]));
 
   const [phase, setPhase] = useState<GamePhase>('title');
   const [outcome, setOutcome] = useState<OutcomeKind>('none');
-  const [albumOpen, setAlbumOpen] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [progress, setProgress] = useState<SaveProgress>(() => loadSaveProgress());
-  const [hud, setHud] = useState<HudSnapshot>(() => makeInitialHud(0));
-  const [dialogueQueue, setDialogueQueue] = useState<DialogueLine[] | null>(null);
-  const [dialogueIndex, setDialogueIndex] = useState(0);
-  const [toastText, setToastText] = useState<string | null>(null);
+  const [chapterIndex, setChapterIndex] = useState<number>(0);
+  const [albumOpen, setAlbumOpen] = useState<boolean>(false);
+  const [muted, setMuted] = useState<boolean>(false);
+  const [progress, setProgress] = useState<SaveProgress>(() => loadProgress());
+  const [dialogue, setDialogue] = useState<ActiveDialogue | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [secretPhotoToast, setSecretPhotoToast] = useState<{ src: string; title: string } | null>(null);
+  const secretToastTimeoutRef = useRef<number | null>(null);
 
-  const phaseRef = useRef<GamePhase>('title');
-  const outcomeRef = useRef<OutcomeKind>('none');
-  const dialogueActiveRef = useRef(false);
-  const albumOpenRef = useRef(false);
-  const pendingPostDialogueActionRef = useRef<(() => void) | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
-  const lastHudSigRef = useRef('');
+  const worldRef = useRef<WorldState>(createWorld(CHAPTERS[0]));
+  const [hud, setHud] = useState<HudSnapshot>(() => buildHudSnapshot(worldRef.current));
 
-  // Unified keyboard + touch input hub
+  const phaseRef = useRef<GamePhase>(phase);
+  const albumOpenRef = useRef<boolean>(albumOpen);
+  const dialogueActiveRef = useRef<boolean>(false);
+  const dialogueHasChoicesRef = useRef<boolean>(false);
+  const chapterIndexRef = useRef<number>(chapterIndex);
+
+  phaseRef.current = phase;
+  albumOpenRef.current = albumOpen;
+  dialogueActiveRef.current = dialogue !== null;
+  dialogueHasChoicesRef.current = Boolean(dialogue?.lines[dialogue.index]?.choices?.length);
+  chapterIndexRef.current = chapterIndex;
+
   const heldKeysRef = useRef<Set<string>>(new Set());
-  const touchHeldRef = useRef({ left: false, right: false, jump: false });
-  const prevJumpHeldRef = useRef(false);
-  const queuedJumpPressRef = useRef(false);
-  const queuedDashPressRef = useRef(false);
-  const queuedInteractPressRef = useRef(false);
+  const touchHeldRef = useRef<{ left: boolean; right: boolean; jump: boolean }>({
+    left: false,
+    right: false,
+    jump: false,
+  });
+  const queuedJumpPressRef = useRef<boolean>(false);
+  const queuedDashPressRef = useRef<boolean>(false);
+  const queuedInteractPressRef = useRef<boolean>(false);
+  const prevJumpHeldRef = useRef<boolean>(false);
+  const toastTimeoutRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    document.body.dataset.state = phase;
+  }, [phase]);
+
+  // Unlock iOS Safari WebAudio on first touch interaction
+  useEffect(() => {
+    const unlockOnTouch = () => {
+      audioRef.current.unlock();
+      window.removeEventListener('touchstart', unlockOnTouch);
+      window.removeEventListener('pointerdown', unlockOnTouch);
+    };
+    window.addEventListener('touchstart', unlockOnTouch, { passive: true });
+    window.addEventListener('pointerdown', unlockOnTouch, { passive: true });
+    return () => {
+      window.removeEventListener('touchstart', unlockOnTouch);
+      window.removeEventListener('pointerdown', unlockOnTouch);
+    };
+  }, []);
+
+  // Support ?autostart=1 (and optional &chapter=0..3) for clean automated verification
+  const autostartHandledRef = useRef(false);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimeoutRef.current !== null) {
+      window.clearTimeout(toastTimeoutRef.current);
+    }
+    toastTimeoutRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 2800);
+  }, []);
+
+  const showSecretPhotoToast = useCallback((src: string, title: string) => {
+    setSecretPhotoToast({ src, title });
+    if (secretToastTimeoutRef.current !== null) {
+      window.clearTimeout(secretToastTimeoutRef.current);
+    }
+    secretToastTimeoutRef.current = window.setTimeout(() => {
+      setSecretPhotoToast(null);
+    }, 3200);
+  }, []);
+
+  const unlockPhotos = useCallback((photoIds: string[]) => {
+    if (photoIds.length === 0) return;
+    setProgress((prev) => {
+      const nextSet = new Set(prev.unlockedPhotoIds);
+      let changed = false;
+      for (const id of photoIds) {
+        if (MEMORY_PHOTO_MAP[id] && !nextSet.has(id)) {
+          nextSet.add(id);
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      const updated: SaveProgress = {
+        ...prev,
+        unlockedPhotoIds: Array.from(nextSet),
+      };
+      saveProgress(updated);
+      return updated;
+    });
+  }, []);
 
   const clearInputs = useCallback(() => {
     heldKeysRef.current.clear();
     touchHeldRef.current = { left: false, right: false, jump: false };
-    prevJumpHeldRef.current = false;
     queuedJumpPressRef.current = false;
     queuedDashPressRef.current = false;
     queuedInteractPressRef.current = false;
+    prevJumpHeldRef.current = false;
   }, []);
-
-  const showToast = useCallback((msg: string) => {
-    setToastText(msg);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToastText(null);
-      toastTimerRef.current = null;
-    }, 3200);
-  }, []);
-
-  const unlockPhotos = useCallback((photoIds: string[], chapterUnlocked?: number) => {
-    setProgress((prev) => {
-      const merged = new Set(prev.unlockedPhotoIds);
-      for (const id of photoIds) {
-        if (MEMORY_PHOTO_MAP[id]) merged.add(id);
-      }
-      const next: SaveProgress = {
-        ...prev,
-        highestUnlockedChapter:
-          chapterUnlocked !== undefined
-            ? Math.max(prev.highestUnlockedChapter, Math.min(CHAPTERS.length - 1, chapterUnlocked))
-            : prev.highestUnlockedChapter,
-        unlockedPhotoIds: Array.from(merged),
-      };
-      persistSaveProgress(next);
-      return next;
-    });
-  }, []);
-
-  const setPhaseImmediate = useCallback((nextPhase: GamePhase) => {
-    phaseRef.current = nextPhase;
-    document.body.dataset.state = nextPhase;
-    setPhase(nextPhase);
-  }, []);
-
-  const openDialogue = useCallback((lines: DialogueLine[], onComplete?: () => void) => {
-    if (!lines.length) {
-      onComplete?.();
-      return;
-    }
-    clearInputs();
-    dialogueActiveRef.current = true;
-    pendingPostDialogueActionRef.current = onComplete ?? null;
-    setDialogueQueue(lines);
-    setDialogueIndex(0);
-  }, [clearInputs]);
-
-  const advanceDialogue = useCallback(() => {
-    setDialogueQueue((queue) => {
-      if (!queue) return null;
-      if (dialogueIndex + 1 < queue.length) {
-        setDialogueIndex((i) => i + 1);
-        return queue;
-      }
-      dialogueActiveRef.current = false;
-      setDialogueIndex(0);
-      const cb = pendingPostDialogueActionRef.current;
-      pendingPostDialogueActionRef.current = null;
-      if (cb) {
-        window.setTimeout(cb, 0);
-      }
-      return null;
-    });
-  }, [dialogueIndex]);
 
   const startChapter = useCallback(
-    (chapterIndex: number, skipIntroDialogue = false) => {
-      const clampedIdx = Math.max(0, Math.min(CHAPTERS.length - 1, chapterIndex));
-      const chapter = CHAPTERS[clampedIdx];
-      const world = createWorld(chapter);
-      worldRef.current = world;
-      clearInputs();
-      setAlbumOpen(false);
-      albumOpenRef.current = false;
-      outcomeRef.current = 'none';
+    (idx: number) => {
+      const clamped = Math.max(0, Math.min(CHAPTERS.length - 1, idx));
+      const chapter = CHAPTERS[clamped];
+      const freshWorld = createWorld(chapter);
+      worldRef.current = freshWorld;
+      setChapterIndex(clamped);
+      chapterIndexRef.current = clamped;
       setOutcome('none');
+      setAlbumOpen(false);
+      setPhase('playing');
+      clearInputs();
 
       const canvas = canvasRef.current;
-      const viewW = canvas ? canvas.clientWidth || window.innerWidth : window.innerWidth;
-      const viewH = canvas ? canvas.clientHeight || window.innerHeight : window.innerHeight;
-      rendererRef.current.resetCamera(world, viewW, viewH);
+      if (canvas) {
+        rendererRef.current.resetCamera(
+          freshWorld,
+          canvas.clientWidth || window.innerWidth,
+          canvas.clientHeight || window.innerHeight
+        );
+      }
 
-      const snap = buildHudSnapshot(world);
-      setHud(snap);
-      lastHudSigRef.current = JSON.stringify(snap);
-
-      setPhaseImmediate('playing');
+      setHud(buildHudSnapshot(freshWorld));
       audioRef.current.unlock();
       audioRef.current.startMusic(chapter.theme);
 
-      if (!skipIntroDialogue && chapter.introDialogue.length > 0) {
-        openDialogue(chapter.introDialogue);
+      if (chapter.introDialogue.length > 0) {
+        setDialogue({
+          lines: chapter.introDialogue,
+          index: 0,
+        });
       } else {
-        dialogueActiveRef.current = false;
-        setDialogueQueue(null);
+        setDialogue(null);
       }
     },
-    [clearInputs, openDialogue, setPhaseImmediate]
+    [clearInputs]
   );
 
-  const handlePause = useCallback(() => {
-    if (phaseRef.current !== 'playing') return;
-    clearInputs();
-    audioRef.current.stopMusic();
-    setPhaseImmediate('paused');
-  }, [clearInputs, setPhaseImmediate]);
+  useEffect(() => {
+    if (autostartHandledRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autostart') === '1') {
+      autostartHandledRef.current = true;
+      const ch = Number.parseInt(params.get('chapter') ?? '0', 10);
+      startChapter(Number.isFinite(ch) ? ch : 0);
+    }
+  }, [startChapter]);
 
-  const handleResume = useCallback(() => {
-    if (phaseRef.current !== 'paused') return;
-    clearInputs();
-    setPhaseImmediate('playing');
-    audioRef.current.startMusic(worldRef.current.chapter.theme);
-  }, [clearInputs, setPhaseImmediate]);
+  const handleChapterCleared = useCallback(
+    (world: WorldState) => {
+      const ch = world.chapter;
+      unlockPhotos(ch.goal.unlocksPhotoIds);
+
+      setProgress((prev) => {
+        const nextHighest = Math.min(CHAPTERS.length - 1, Math.max(prev.highestUnlockedChapter, ch.index + 1));
+        const elapsed = Math.round(world.elapsedPlayTime);
+        const prevBest = prev.bestChapterTimes[ch.index];
+        const bestTime = prevBest === undefined ? elapsed : Math.min(prevBest, elapsed);
+        const prevSparks = prev.totalSparksCollected[ch.index] ?? 0;
+        const bestSparks = Math.max(prevSparks, world.collectedSparks.size);
+
+        const updated: SaveProgress = {
+          ...prev,
+          highestUnlockedChapter: nextHighest,
+          bestChapterTimes: { ...prev.bestChapterTimes, [ch.index]: bestTime },
+          totalSparksCollected: { ...prev.totalSparksCollected, [ch.index]: bestSparks },
+        };
+        saveProgress(updated);
+        return updated;
+      });
+
+      const isFinale = ch.index >= CHAPTERS.length - 1;
+      const finishOutcome = () => {
+        setHud(buildHudSnapshot(world));
+        setOutcome(isFinale ? 'finale' : 'chapter_clear');
+        setPhase('gameover');
+        if (isFinale) {
+          unlockPhotos(MEMORY_PHOTOS.map((p) => p.id));
+        }
+      };
+
+      if (ch.goal.outroDialogue.length > 0) {
+        setDialogue({
+          lines: ch.goal.outroDialogue,
+          index: 0,
+          onComplete: finishOutcome,
+        });
+      } else {
+        finishOutcome();
+      }
+    },
+    [unlockPhotos]
+  );
+
+  const advanceDialogue = useCallback(() => {
+    setDialogue((prev) => {
+      if (!prev) return null;
+      const currentLine = prev.lines[prev.index];
+      if (currentLine?.choices && currentLine.choices.length > 0) {
+        return prev;
+      }
+      if (prev.index + 1 < prev.lines.length) {
+        return { ...prev, index: prev.index + 1 };
+      }
+      if (prev.onComplete) {
+        window.setTimeout(prev.onComplete, 0);
+      }
+      return null;
+    });
+  }, []);
+
+  const chooseDialogueOption = useCallback((choice: DialogueChoice) => {
+    setDialogue((prev) => {
+      if (!prev) return null;
+      const remaining = prev.lines.slice(prev.index + 1);
+      const nextLines = [...choice.reply, ...remaining];
+      if (nextLines.length === 0) {
+        if (prev.onComplete) {
+          window.setTimeout(prev.onComplete, 0);
+        }
+        return null;
+      }
+      return {
+        lines: nextLines,
+        index: 0,
+        onComplete: prev.onComplete,
+      };
+    });
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    const nextMuted = audioRef.current.toggleMute();
+    setMuted(nextMuted);
+    showToast(nextMuted ? 'Звук выключен' : 'Звук включён');
+  }, [showToast]);
+
+  const handlePauseToggle = useCallback(() => {
+    if (albumOpenRef.current) {
+      setAlbumOpen(false);
+      return;
+    }
+    if (phaseRef.current === 'playing') {
+      clearInputs();
+      setPhase('paused');
+    } else if (phaseRef.current === 'paused') {
+      setPhase('playing');
+    }
+  }, [clearInputs]);
 
   const handleRestart = useCallback(() => {
-    startChapter(worldRef.current.chapter.index, true);
+    startChapter(chapterIndexRef.current);
   }, [startChapter]);
 
   const handleNextChapter = useCallback(() => {
-    const idx = worldRef.current.chapter.index;
-    if (idx + 1 < CHAPTERS.length) {
-      startChapter(idx + 1, false);
+    if (chapterIndexRef.current + 1 < CHAPTERS.length) {
+      startChapter(chapterIndexRef.current + 1);
     } else {
-      startChapter(0, false);
+      startChapter(0);
     }
   }, [startChapter]);
 
   const handleReturnTitle = useCallback(() => {
     clearInputs();
-    dialogueActiveRef.current = false;
-    setDialogueQueue(null);
-    outcomeRef.current = 'none';
+    setDialogue(null);
+    setAlbumOpen(false);
     setOutcome('none');
+    setPhase('title');
     audioRef.current.stopMusic();
-    setPhaseImmediate('title');
-  }, [clearInputs, setPhaseImmediate]);
-
-  const handleToggleMute = useCallback(() => {
-    const nowMuted = audioRef.current.toggleMute();
-    setMuted(nowMuted);
-  }, []);
+  }, [clearInputs]);
 
   const handleUnlockAllAlbum = useCallback(() => {
-    unlockPhotos(
-      MEMORY_PHOTOS.map((p) => p.id),
-      CHAPTERS.length - 1
-    );
-  }, [unlockPhotos]);
+    unlockPhotos(MEMORY_PHOTOS.map((p) => p.id));
+    showToast(`Открыты все ${MEMORY_PHOTOS.length} фото в альбоме`);
+  }, [unlockPhotos, showToast]);
 
   const handleTouchInput = useCallback(
     (control: 'left' | 'right' | 'jump' | 'dash' | 'interact', active: boolean) => {
-      if (control === 'left') touchHeldRef.current.left = active;
-      if (control === 'right') touchHeldRef.current.right = active;
-      if (control === 'jump') {
-        if (active && !touchHeldRef.current.jump) queuedJumpPressRef.current = true;
+      audioRef.current.unlock();
+      if (control === 'left' || control === 'right') {
+        touchHeldRef.current[control] = active;
+      } else if (control === 'jump') {
+        if (active && !touchHeldRef.current.jump) {
+          queuedJumpPressRef.current = true;
+        }
         touchHeldRef.current.jump = active;
+      } else if (control === 'dash' && active) {
+        queuedDashPressRef.current = true;
+      } else if (control === 'interact' && active) {
+        queuedInteractPressRef.current = true;
       }
-      if (control === 'dash' && active) queuedDashPressRef.current = true;
-      if (control === 'interact' && active) queuedInteractPressRef.current = true;
     },
     []
   );
 
-  // Store latest handlers in refs so main RAF & key listeners never tear down
-  const handlersRef = useRef({
-    startChapter,
-    handlePause,
-    handleResume,
-    handleRestart,
-    handleToggleMute,
-    advanceDialogue,
-    openDialogue,
-    unlockPhotos,
-    setPhaseImmediate,
-    showToast,
-  });
-  handlersRef.current = {
-    startChapter,
-    handlePause,
-    handleResume,
-    handleRestart,
-    handleToggleMute,
-    advanceDialogue,
-    openDialogue,
-    unlockPhotos,
-    setPhaseImmediate,
-    showToast,
-  };
-
-  // Support ?autostart=1 query param on initial mount
+  // Global keyboard controls
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') {
-      const chParam = Number(params.get('chapter') ?? '0');
-      const startIdx = Number.isFinite(chParam) ? chParam : 0;
-      handlersRef.current.startChapter(startIdx, true);
-    }
-  }, []);
+    const gameCodes = new Set([
+      'Space',
+      'ArrowLeft',
+      'ArrowRight',
+      'ArrowUp',
+      'ArrowDown',
+      'KeyA',
+      'KeyD',
+      'KeyW',
+      'ShiftLeft',
+      'ShiftRight',
+      'KeyX',
+      'KeyE',
+    ]);
 
-  // Global keyboard & focus-loss hygiene
-  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const code = e.code;
-
-      if (
-        code === 'Space' ||
-        code === 'ArrowUp' ||
-        code === 'ArrowDown' ||
-        code === 'ArrowLeft' ||
-        code === 'ArrowRight'
-      ) {
+      if (gameCodes.has(e.code)) {
         e.preventDefault();
       }
+      if (e.repeat) return;
 
-      if (albumOpenRef.current) {
-        if (code === 'Escape') {
-          albumOpenRef.current = false;
-          setAlbumOpen(false);
+      if (e.code === 'KeyM') {
+        handleToggleMute();
+        return;
+      }
+
+      if (e.code === 'Escape' || e.code === 'KeyP') {
+        if (phaseRef.current === 'playing' || phaseRef.current === 'paused') {
+          handlePauseToggle();
         }
         return;
       }
 
-      if (phaseRef.current === 'title') {
-        if (code === 'Enter' || code === 'Space') {
-          handlersRef.current.startChapter(0, false);
-        }
+      if (e.code === 'KeyR' && (phaseRef.current === 'playing' || phaseRef.current === 'paused')) {
+        handleRestart();
         return;
       }
 
       if (dialogueActiveRef.current) {
-        if (!e.repeat && (code === 'Enter' || code === 'Space' || code === 'KeyE')) {
-          handlersRef.current.advanceDialogue();
+        if (
+          !dialogueHasChoicesRef.current &&
+          (e.code === 'Enter' || e.code === 'Space' || e.code === 'KeyE')
+        ) {
+          e.preventDefault();
+          advanceDialogue();
         }
         return;
       }
 
-      if (!e.repeat) {
-        if (code === 'KeyM') {
-          handlersRef.current.handleToggleMute();
-          return;
-        }
-        if (code === 'Escape' || code === 'KeyP') {
-          if (phaseRef.current === 'playing') {
-            handlersRef.current.handlePause();
-          } else if (phaseRef.current === 'paused') {
-            handlersRef.current.handleResume();
-          }
-          return;
-        }
-        if (code === 'KeyR' && phaseRef.current === 'playing') {
-          handlersRef.current.handleRestart();
-          return;
-        }
-      }
-
       if (phaseRef.current !== 'playing') return;
 
-      if (!e.repeat) {
-        if (code === 'Space' || code === 'KeyW' || code === 'ArrowUp') {
-          queuedJumpPressRef.current = true;
-        }
-        if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyX' || code === 'KeyK') {
-          queuedDashPressRef.current = true;
-        }
-        if (code === 'KeyE' || code === 'Enter') {
-          queuedInteractPressRef.current = true;
-        }
+      heldKeysRef.current.add(e.code);
+      if (e.code === 'Space' || e.code === 'KeyW' || e.code === 'ArrowUp') {
+        queuedJumpPressRef.current = true;
       }
-      heldKeysRef.current.add(code);
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyX') {
+        queuedDashPressRef.current = true;
+      }
+      if (e.code === 'KeyE') {
+        queuedInteractPressRef.current = true;
+      }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
       heldKeysRef.current.delete(e.code);
     };
 
-    const onBlurOrHidden = () => {
-      clearInputs();
-    };
+    const onBlur = () => clearInputs();
 
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, { passive: false });
     window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlurOrHidden);
-    document.addEventListener('visibilitychange', onBlurOrHidden);
-
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onBlurOrHidden);
-      document.removeEventListener('visibilitychange', onBlurOrHidden);
+      window.removeEventListener('blur', onBlur);
     };
-  }, [clearInputs]);
+  }, [advanceDialogue, clearInputs, handlePauseToggle, handleRestart, handleToggleMute]);
 
-  // Isolated 60 FPS Simulation & Canvas Render Loop (mounted once)
+  const handlersRef = useRef({
+    showToast,
+    showSecretPhotoToast,
+    unlockPhotos,
+    handleChapterCleared,
+    setDialogue,
+    setOutcome,
+    setPhase,
+    setHud,
+  });
+  handlersRef.current = {
+    showToast,
+    showSecretPhotoToast,
+    unlockPhotos,
+    handleChapterCleared,
+    setDialogue,
+    setOutcome,
+    setPhase,
+    setHud,
+  };
+
+  // Isolated 60 FPS Simulation & Canvas Render Loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const isAutomated = typeof navigator !== 'undefined' && navigator.webdriver === true;
     let width = window.innerWidth;
     let height = window.innerHeight;
-    let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    let dpr = isAutomated ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
 
     const resize = () => {
       width = canvas.clientWidth || window.innerWidth;
       height = canvas.clientHeight || window.innerHeight;
-      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      dpr = isAutomated ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
       canvas.width = Math.max(1, Math.round(width * dpr));
       canvas.height = Math.max(1, Math.round(height * dpr));
     };
@@ -381,10 +494,23 @@ export default function App() {
     ro.observe(canvas);
 
     let rafId = 0;
+    let timeoutId = 0;
+    let disposed = false;
     let lastTime = performance.now();
     let titleTime = 0;
     let frameCount = 0;
-    const isAutomated = typeof navigator !== 'undefined' && navigator.webdriver === true;
+
+    const scheduleNext = () => {
+      if (disposed) return;
+      if (isAutomated) {
+        const delayMs = dialogueActiveRef.current || phaseRef.current === 'title' ? 220 : 110;
+        timeoutId = window.setTimeout(() => {
+          if (!disposed) rafId = window.requestAnimationFrame(frame);
+        }, delayMs);
+      } else {
+        rafId = window.requestAnimationFrame(frame);
+      }
+    };
 
     const frame = (now: number) => {
       const rawDt = (now - lastTime) / 1000;
@@ -392,14 +518,8 @@ export default function App() {
       const dt = Math.min(Math.max(rawDt, 0), 0.05);
       frameCount += 1;
 
-      // Pause background canvas repaints while fullscreen modal covers the screen
       if (albumOpenRef.current || phaseRef.current === 'paused' || phaseRef.current === 'gameover') {
-        rafId = window.requestAnimationFrame(frame);
-        return;
-      }
-
-      if (isAutomated && frameCount % 3 !== 1 && phaseRef.current === 'title') {
-        rafId = window.requestAnimationFrame(frame);
+        scheduleNext();
         return;
       }
 
@@ -442,165 +562,158 @@ export default function App() {
             audioRef.current.playEvent(ev);
 
             if (ev.type === 'checkpoint') {
-              handlersRef.current.showToast('Фонарь зажжён · Контрольная точка сохранена');
+              handlersRef.current.showToast('Фонарь зажжён · Сохранение');
+            } else if (ev.type === 'switch_hit' || ev.type === 'gate_open' || ev.type === 'gate_break') {
+              if (ev.toastText) handlersRef.current.showToast(ev.toastText);
+            } else if (ev.type === 'boss_start' && ev.dialogue) {
+              handlersRef.current.setDialogue({
+                lines: ev.dialogue,
+                index: 0,
+              });
+            } else if (ev.type === 'boss_defeat' && ev.dialogue) {
+              handlersRef.current.setDialogue({
+                lines: ev.dialogue,
+                index: 0,
+              });
             } else if (ev.type === 'polaroid' && ev.photoId) {
-              const photo = MEMORY_PHOTO_MAP[ev.photoId];
+              // Non-blocking secret keepsake unlock (like Celeste Strawberries — never interrupts flow!)
               handlersRef.current.unlockPhotos([ev.photoId]);
+              const photo = MEMORY_PHOTO_MAP[ev.photoId];
               if (photo) {
-                handlersRef.current.openDialogue([
-                  {
-                    speaker: `Найден кадр · ${photo.dateLabel}`,
-                    appearance: world.chapter.wifeOutfit,
-                    text: `${photo.title}: ${photo.caption}`,
-                    photoId: photo.id,
-                  },
-                ]);
+                handlersRef.current.showSecretPhotoToast(photo.src, photo.title);
               }
             } else if (ev.type === 'npc_dialogue' && ev.dialogue) {
               if (ev.photoId) {
                 handlersRef.current.unlockPhotos([ev.photoId]);
               }
               if (ev.abilityGranted === 'double_jump') {
-                handlersRef.current.showToast('Открыто умение: Двойной прыжок (Пробел ×2)');
+                handlersRef.current.showToast('Открыт двойной прыжок!');
               } else if (ev.abilityGranted === 'dash') {
-                handlersRef.current.showToast('Открыто умение: Рывок сердца (Shift или X)');
+                handlersRef.current.showToast('Открыт рывок! Сноси преграды!');
               }
-              handlersRef.current.openDialogue(ev.dialogue);
+              handlersRef.current.setDialogue({
+                lines: ev.dialogue,
+                index: 0,
+              });
             } else if (ev.type === 'chapter_clear') {
-              const ch = world.chapter;
-              const isFinale = ch.index >= CHAPTERS.length - 1;
-              const unlockIds = isFinale
-                ? MEMORY_PHOTOS.map((p) => p.id)
-                : ch.goal.unlocksPhotoIds;
-              handlersRef.current.unlockPhotos(unlockIds, ch.index + 1);
-              audioRef.current.stopMusic();
-
-              const finishChapter = () => {
-                const finalSnap = buildHudSnapshot(world);
-                setHud(finalSnap);
-                outcomeRef.current = isFinale ? 'finale' : 'chapter_clear';
-                setOutcome(outcomeRef.current);
-                handlersRef.current.setPhaseImmediate('gameover');
-              };
-
-              if (ev.dialogue && ev.dialogue.length > 0) {
-                handlersRef.current.openDialogue(ev.dialogue, finishChapter);
-              } else {
-                finishChapter();
-              }
+              handlersRef.current.handleChapterCleared(world);
             }
           }
 
-          // Check delayed defeat trigger after brief final beat
           if (world.defeated && world.defeatDelay <= 0 && phaseRef.current === 'playing') {
-            audioRef.current.stopMusic();
-            const defeatSnap = buildHudSnapshot(world);
-            setHud(defeatSnap);
-            outcomeRef.current = 'defeat';
-            setOutcome('defeat');
-            handlersRef.current.setPhaseImmediate('gameover');
-          }
-
-          // Throttled HUD updates only when discrete values change
-          const nextHud = buildHudSnapshot(world);
-          const sig = `${nextHud.hp}|${nextHud.sparks}|${nextHud.polaroidsCollected}|${nextHud.doubleJumpUnlocked}|${nextHud.dashUnlocked}|${nextHud.dashReady}|${nextHud.nearbyNpcName}|${nextHud.chapterIndex}`;
-          if (sig !== lastHudSigRef.current) {
-            lastHudSigRef.current = sig;
-            setHud(nextHud);
+            handlersRef.current.setHud(buildHudSnapshot(world));
+            handlersRef.current.setOutcome('defeat');
+            handlersRef.current.setPhase('gameover');
           }
         }
 
-        rendererRef.current.renderWorld(
-          ctx,
-          world,
-          width,
-          height,
-          phaseRef.current === 'playing' && !dialogueActiveRef.current ? dt : 0.0001
-        );
+        rendererRef.current.renderWorld(ctx, world, width, height, dt);
+
+        if (frameCount % 6 === 0 && phaseRef.current === 'playing') {
+          handlersRef.current.setHud(buildHudSnapshot(world));
+        }
       }
 
       ctx.restore();
-      rafId = window.requestAnimationFrame(frame);
+      scheduleNext();
     };
 
     rafId = window.requestAnimationFrame(frame);
-
     return () => {
+      disposed = true;
       window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timeoutId);
       ro.disconnect();
-      audioRef.current.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    return () => {
+      audio.dispose();
     };
   }, []);
 
   return (
-    <main className="relative w-screen h-screen overflow-hidden bg-[#120e18]">
-      {/* Isolated Full-Bleed Canvas Viewport */}
+    <main className="relative w-full h-full overflow-hidden bg-[#120e18] select-none">
       <canvas
         ref={canvasRef}
-        data-testid="game-canvas"
         className="block w-full h-full"
         aria-label="Игровое поле «Шесть ноябрей»"
       />
 
-      {/* Title Screen Overlay */}
-      {phase === 'title' && !albumOpen && (
+      {phase === 'title' && (
         <TitleOverlay
           progress={progress}
-          onStartChapter={(idx) => startChapter(idx, false)}
-          onOpenAlbum={() => {
-            albumOpenRef.current = true;
-            setAlbumOpen(true);
-          }}
+          onStartChapter={startChapter}
+          onOpenAlbum={() => setAlbumOpen(true)}
         />
       )}
 
-      {/* Active Playing HUD */}
       {phase === 'playing' && (
         <GameHud
           hud={hud}
           muted={muted}
+          dialogueActive={dialogue !== null}
           onToggleMute={handleToggleMute}
-          onPause={handlePause}
+          onPause={handlePauseToggle}
           onRestart={handleRestart}
           onTouchInput={handleTouchInput}
         />
       )}
 
-      {/* Quiet Ability / Checkpoint Notification */}
-      {phase === 'playing' && toastText && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-20 pointer-events-none px-4 py-2 rounded-lg bg-[#191124]/92 border border-[#f2c97d]/45 text-xs sm:text-sm font-medium text-[#fff4db] shadow-lg whitespace-nowrap">
-          {toastText}
-        </div>
-      )}
-
-      {/* Story Dialogue & Real Polaroid Reveal */}
-      {phase === 'playing' && dialogueQueue && (
+      {phase === 'playing' && dialogue && (
         <DialogueBox
-          lines={dialogueQueue}
-          currentIndex={dialogueIndex}
+          lines={dialogue.lines}
+          currentIndex={dialogue.index}
           onAdvance={advanceDialogue}
+          onChoose={chooseDialogueOption}
         />
       )}
 
-      {/* Pause, Defeat, Chapter Clear, Finale & Memory Album Modals */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-20 sm:top-22 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-[#1b1228]/94 border border-[#f2c97d]/50 text-xs sm:text-sm font-medium text-[#fff4dc] shadow-lg pointer-events-none max-w-[90vw] truncate"
+        >
+          {toast}
+        </div>
+      )}
+
+      {secretPhotoToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-20 right-3 sm:right-5 z-40 flex items-center gap-2.5 p-2 pr-3.5 rounded-xl bg-[#1a1126]/95 border border-[#f2c97d]/55 shadow-2xl pointer-events-none max-w-[260px]"
+        >
+          <img
+            src={secretPhotoToast.src}
+            alt={secretPhotoToast.title}
+            referrerPolicy="no-referrer"
+            className="w-11 h-11 rounded object-cover border border-[#fffdf9]/80 shrink-0"
+          />
+          <div className="min-w-0">
+            <div className="text-[10px] uppercase tracking-wider font-semibold text-[#ffd166]">
+              Секрет в Альбоме
+            </div>
+            <div className="text-xs font-medium text-[#fff5e4] truncate">{secretPhotoToast.title}</div>
+          </div>
+        </div>
+      )}
+
       <StatusModals
         phase={phase}
         outcome={outcome}
         snapshot={hud}
         albumOpen={albumOpen}
         progress={progress}
-        onResume={handleResume}
+        onResume={handlePauseToggle}
         onRestart={handleRestart}
         onNextChapter={handleNextChapter}
         onReturnTitle={handleReturnTitle}
-        onOpenAlbum={() => {
-          albumOpenRef.current = true;
-          setAlbumOpen(true);
-        }}
-        onCloseAlbum={() => {
-          albumOpenRef.current = false;
-          setAlbumOpen(false);
-        }}
+        onOpenAlbum={() => setAlbumOpen(true)}
+        onCloseAlbum={() => setAlbumOpen(false)}
         onUnlockAllAlbum={handleUnlockAllAlbum}
       />
     </main>

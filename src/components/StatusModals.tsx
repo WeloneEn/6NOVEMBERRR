@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { CHAPTERS } from '../game/levels';
-import { ANNIVERSARY_LETTER, MEMORY_PHOTOS } from '../game/storyData';
+import { ANNIVERSARY_LETTER, assetUrl, MEMORY_PHOTOS } from '../game/storyData';
 import type { GamePhase, HudSnapshot, MemoryPhoto, OutcomeKind, SaveProgress } from '../game/types';
 
 interface StatusModalsProps {
@@ -109,7 +109,7 @@ export function StatusModals({
                 Альбом воспоминаний
               </h2>
               <p className="text-xs sm:text-sm text-[#d9c7bc]">
-                6 ноября · 6 лет вместе · Открыто кадров: {progress.unlockedPhotoIds.length} из {MEMORY_PHOTOS.length}
+                6 ноября · 6 лет вместе · Свадьба 17 августа 2024 · Открыто: {progress.unlockedPhotoIds.length} из {MEMORY_PHOTOS.length}
               </p>
             </div>
             <div className="flex items-center gap-2.5">
@@ -244,10 +244,10 @@ export function StatusModals({
       >
         <div className="w-full max-w-md rounded-2xl bg-[#191124] border border-[#f6a9bf]/40 shadow-2xl p-6 text-center">
           <h2 className="font-display text-3xl font-bold text-[#fff8ee] mb-1">
-            Не сдавайся, любимая!
+            Ой, зацепилась!
           </h2>
           <p className="text-sm text-[#decad6] mb-5">
-            Наши пушистые уже ждут на старте главы — попробуем пройти этот путь ещё раз.
+            Соня и Алиса уже хихикают — ничего страшного, давай ещё разок!
           </p>
 
           <div className="grid grid-cols-3 gap-2.5 mb-6">
@@ -381,7 +381,7 @@ export function StatusModals({
         <div className="flex items-center justify-center gap-4 mb-5">
           <div className="w-28 sm:w-36 bg-[#fffdf9] p-1.5 pb-3 rounded shadow-lg -rotate-3">
             <img
-              src="/assets/aistudio/image_83675f11.png"
+              src={assetUrl('image_83675f11.png')}
               alt="Наши кольца в день свадьбы"
               referrerPolicy="no-referrer"
               className="w-full aspect-square object-cover rounded-sm"
@@ -389,7 +389,7 @@ export function StatusModals({
           </div>
           <div className="w-28 sm:w-36 bg-[#fffdf9] p-1.5 pb-3 rounded shadow-lg rotate-2">
             <img
-              src="/assets/aistudio/image_ebf84444.png"
+              src={assetUrl('image_ebf84444.png')}
               alt="Наш первый свадебный танец"
               referrerPolicy="no-referrer"
               className="w-full aspect-square object-cover rounded-sm"
@@ -413,7 +413,7 @@ export function StatusModals({
             onClick={onOpenAlbum}
             className="px-5 py-2.5 rounded-lg bg-[#e69a5a] hover:bg-[#f0ac70] text-[#1a101f] font-semibold text-sm cursor-pointer whitespace-nowrap"
           >
-            Открыть весь альбом (9 фото)
+            Открыть весь альбом ({MEMORY_PHOTOS.length} фото)
           </button>
           <button
             type="button"
